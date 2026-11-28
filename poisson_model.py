@@ -9,7 +9,7 @@ from collector import PASTA_TREINO, ler_contadores_chrome
 STATES = ['INIT', 'FILE_IO', 'PROC', 'NET_OUT', 'PRIV_EXEC', 'MEM_ALLOC']
 STATE_IDX = {s: i for i, s in enumerate(STATES)}
 
-INTERVALO_LEITURA = 0.5  # 50 Hz (respeita resolução do relógio do Windows)
+INTERVALO_LEITURA = 0.5   # 50 Hz (respeita resolução do relógio do Windows)
 ALPHA = 0.001             # Nível de significância (0.1%)
 Z_ALPHA = 3.0902          # Z-score unilateral para alpha = 0.001
 PISO_MU = 1.0             # Evita mu = 0 em categorias sem atividade no treino
