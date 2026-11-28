@@ -1,4 +1,4 @@
-package collector;
+package collector.old;
 import sun.misc.Signal;
 import java.io.*;
 import java.nio.file.*;

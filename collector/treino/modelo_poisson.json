@@ -1,0 +1,35 @@
+{
+  "duracao_janela_s": 60.0,
+  "grupos": {
+    "INIT": {
+      "mu": 136,
+      "k_alerta": 173,
+      "metodo": "Normal"
+    },
+    "FILE_IO": {
+      "mu": 134,
+      "k_alerta": 170,
+      "metodo": "Normal"
+    },
+    "PROC": {
+      "mu": 134,
+      "k_alerta": 170,
+      "metodo": "Normal"
+    },
+    "NET_OUT": {
+      "mu": 133,
+      "k_alerta": 169,
+      "metodo": "Normal"
+    },
+    "PRIV_EXEC": {
+      "mu": 1,
+      "k_alerta": 6,
+      "metodo": "Exato"
+    },
+    "MEM_ALLOC": {
+      "mu": 99,
+      "k_alerta": 130,
+      "metodo": "Normal"
+    }
+  }
+}

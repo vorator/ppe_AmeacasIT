@@ -11,7 +11,7 @@ import psutil
 STATES = ['INIT', 'FILE_IO', 'PROC', 'NET_OUT', 'PRIV_EXEC', 'MEM_ALLOC']
 STATE_IDX = {s: i for i, s in enumerate(STATES)}
 
-DURACAO_SEGUNDOS = 5.0     # duração da monitarização de treino 
+DURACAO_SEGUNDOS = 5.0      # duração da monitarização de treino 
 INTERVALO_LEITURA = 0.01    # intervalo de snapshot (50 Hz)
 FATOR_AUMENTO = 2.0         # 100% de aumento
 MIN_EVENTOS_NORMA = 5       # Piso mínimo para evitar falsos positivos
