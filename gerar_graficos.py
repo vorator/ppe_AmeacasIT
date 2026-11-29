@@ -34,62 +34,57 @@ def carregar_modelos():
 def grafico_1_cauda_poisson(mod_poisson):
     grupos = mod_poisson["grupos"]
     duracao = mod_poisson["duracao_janela_s"]
+    nomes = list(grupos.keys())
+    n_grupos = len(nomes)
 
-    # Escolhe um grupo de cada regime (Exato e Normal)
-    g_exato = next((g for g, d in grupos.items() if d["metodo"] == "Exato"), min(grupos, key=lambda g: grupos[g]["mu"]))
-    g_normal = next((g for g, d in grupos.items() if d["metodo"] == "Normal"), max(grupos, key=lambda g: grupos[g]["mu"]))
+    ncols = 3
+    nrows = math.ceil(n_grupos / ncols)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(15, 4.6 * nrows))
+    axes = np.atleast_1d(axes).flatten()
 
-    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    for idx, nome in enumerate(nomes):
+        ax = axes[idx]
+        dados = grupos[nome]
+        mu_real = dados["mu"]
+        k_alerta = dados["k_alerta"]
+        metodo = dados["metodo"]
 
-    # --- Esquerda: Poisson Exata ---
-    mu_e = max(grupos[g_exato]["mu"], 1.0)
-    k_alerta_e = grupos[g_exato]["k_alerta"]
-    ks = np.arange(0, max(k_alerta_e + 4, int(mu_e * 4) + 5))
-    probs = [math.exp(-mu_e) * (mu_e ** int(k)) / math.factorial(int(k)) * 100.0 for k in ks]
-    cores = ["#2b6cb0" if k < k_alerta_e else "#e53e3e" for k in ks]
+        if metodo == "Exato":
+            mu_e = max(mu_real, 1.0)
+            ks = np.arange(0, max(k_alerta + 4, int(mu_e * 4) + 5))
+            probs = [math.exp(-mu_e) * (mu_e ** int(k)) / math.factorial(int(k)) * 100.0 for k in ks]
+            cores = ["#2b6cb0" if k < k_alerta else "#e53e3e" for k in ks]
 
-    ax = axes[0]
-    ax.bar(ks, probs, color=cores, edgecolor="white", width=0.75)
-    ax.axvline(k_alerta_e - 0.5, color="#c53030", linestyle="--", linewidth=1.8, label=f"Limiar k ≥ {k_alerta_e} (α=0.001)")
-    ax.set_title(f"Regime Exato — {g_exato} (μ = {grupos[g_exato]['mu']} ev/{duracao:.0f}s)", fontweight="bold")
-    ax.set_xlabel("Nº de eventos (k) na janela")
-    ax.set_ylabel("Probabilidade P(K = k) [%]")
-    ax.set_xticks(ks)
-    ax.grid(axis="y", linestyle=":", alpha=0.6)
-    ax.legend(loc="upper right")
+            ax.bar(ks, probs, color=cores, edgecolor="white", width=0.75)
+            ax.axvline(k_alerta - 0.5, color="#c53030", linestyle="--", linewidth=1.6,
+                       label=f"Limiar k ≥ {k_alerta}")
+            ax.set_ylabel("Probabilidade P(K = k) [%]")
+            ax.set_xticks(ks)
+            ax.legend(loc="upper right", fontsize=8.5)
+        else:
+            mu_n = max(mu_real, 20.0)
+            sigma_n = math.sqrt(mu_n)
+            x = np.linspace(max(0, mu_n - 4 * sigma_n), mu_n + 4.5 * sigma_n, 400)
+            y = (1.0 / (sigma_n * np.sqrt(2 * np.pi))) * np.exp(-0.5 * ((x - mu_n) / sigma_n) ** 2) * 100.0
 
-    # Anotação da cauda
-    ax.annotate(
-        "Cauda direita\n(Zona de Alerta)",
-        xy=(k_alerta_e, max(probs) * 0.08),
-        xytext=(k_alerta_e + 0.4, max(probs) * 0.45),
-        arrowprops=dict(arrowstyle="->", color="#c53030", lw=1.5),
-        color="#c53030",
-        fontweight="bold",
-        fontsize=9,
-    )
+            ax.plot(x, y, color="#2b6cb0", linewidth=2.0)
+            ax.fill_between(x, y, where=(x < k_alerta), color="#2b6cb0", alpha=0.25, label="Normal (99.9%)")
+            ax.fill_between(x, y, where=(x >= k_alerta), color="#e53e3e", alpha=0.75, label=f"Alerta k ≥ {k_alerta}")
+            ax.axvline(mu_n, color="#2d3748", linestyle=":", linewidth=1.3, label=f"μ = {mu_real}")
+            ax.axvline(k_alerta, color="#c53030", linestyle="--", linewidth=1.6)
+            ax.set_ylabel("Densidade [%]")
+            ax.legend(loc="upper left", fontsize=8)
 
-    # --- Direita: Aproximação Normal ---
-    mu_n = max(grupos[g_normal]["mu"], 20.0)
-    sigma_n = math.sqrt(mu_n)
-    k_alerta_n = grupos[g_normal]["k_alerta"]
+        ax.set_title(f"{nome} ({metodo} | μ = {mu_real} ev/{duracao:.0f}s)", fontweight="bold", fontsize=10.5)
+        ax.set_xlabel("Nº de eventos (k) na janela")
+        ax.grid(axis="y", linestyle=":", alpha=0.6)
 
-    x = np.linspace(max(0, mu_n - 4 * sigma_n), mu_n + 4.5 * sigma_n, 400)
-    y = (1.0 / (sigma_n * np.sqrt(2 * np.pi))) * np.exp(-0.5 * ((x - mu_n) / sigma_n) ** 2) * 100.0
+    # Oculta subplots vazios caso o nº de grupos não seja múltiplo de 3
+    for idx in range(n_grupos, len(axes)):
+        axes[idx].axis("off")
 
-    ax2 = axes[1]
-    ax2.plot(x, y, color="#2b6cb0", linewidth=2.2)
-    ax2.fill_between(x, y, where=(x < k_alerta_n), color="#2b6cb0", alpha=0.25, label="Corpo Normal (99.9%)")
-    ax2.fill_between(x, y, where=(x >= k_alerta_n), color="#e53e3e", alpha=0.75, label=f"Cauda / Alerta k ≥ {k_alerta_n} (0.1%)")
-    ax2.axvline(mu_n, color="#2d3748", linestyle=":", linewidth=1.4, label=f"Média μ = {grupos[g_normal]['mu']}")
-    ax2.axvline(k_alerta_n, color="#c53030", linestyle="--", linewidth=1.8)
-    ax2.set_title(f"Aproximação Normal — {g_normal} (μ = {grupos[g_normal]['mu']} ev/{duracao:.0f}s)", fontweight="bold")
-    ax2.set_xlabel("Nº de eventos (k) na janela")
-    ax2.set_ylabel("Densidade de Probabilidade [%]")
-    ax2.grid(axis="y", linestyle=":", alpha=0.6)
-    ax2.legend(loc="upper left", fontsize=8.5)
-
-    plt.suptitle("Modelo Volumétrico de Poisson — Corpo Normal vs. Cauda de Alerta", fontsize=13, fontweight="bold")
+    plt.suptitle("Modelo Volumétrico de Poisson — Corpo Normal vs. Cauda de Alerta (α = 0.001)",
+                 fontsize=13.5, fontweight="bold")
     plt.tight_layout()
     caminho = os.path.join(PASTA_GRAFICOS, "01_cauda_poisson.png")
     plt.savefig(caminho, dpi=180)
