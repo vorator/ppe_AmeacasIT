@@ -3,16 +3,36 @@ import json
 import math
 import os
 import shutil
-import socket
 import socketserver
 import subprocess
 import tempfile
 import threading
 import time
+from datetime import datetime
 
 PASTA_TREINO = os.path.join("collector", "treino")
 FICHEIRO_POISSON = os.path.join(PASTA_TREINO, "modelo_poisson.json")
 FICHEIRO_MARKOV = os.path.join(PASTA_TREINO, "modelo_markov.json")
+
+
+FICHEIRO_ENSAIOS = os.path.join(PASTA_TREINO, "ensaios_ataque.log")
+
+
+def registar_ensaio(texto):
+    """Hora de início/fim de cada ensaio, para medir latência e falsos alarmes."""
+    with open(FICHEIRO_ENSAIOS, "a", encoding="utf-8") as f:
+        f.write(f"{datetime.now().isoformat(timespec='milliseconds')} {texto}\n")
+
+
+def terminar_arvore(proc):
+    """Termina apenas a instância lançada pelo ensaio e os respetivos subprocessos."""
+    if proc.poll() is None:
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
 
 
 def encontrar_chrome():
@@ -77,19 +97,20 @@ def ataque_poisson(chrome_exe):
     print("\n=== [ATAQUE 1] SIMULAÇÃO VOLUMÉTRICA (POISSON / DoS) ===")
     print(f"Janela alvo: {duracao:.0f}s | Limiares a superar:")
     for g, d in grupos.items():
-        print(f"  - {g:10s}: k_alerta = {d['k_alerta']} (mu={d['mu']})")
+        print(f"  - {g:10s}: k_alerta = {d['k_alerta']} (mu={d['mu']:.2f})")
+    print("Nota: não há garantia de que a carga ultrapasse todos os limiares.")
 
-    # Página HTML/JS que força o chrome.exe a alocar RAM (>1MB), CPU, I/O e Rede
+    # Página HTML/JS que gera carga local (memória, armazenamento e pedidos HTTP)
     html_stress = """
     <html><body><script>
       let lixo = [];
       setInterval(() => {
-        // Aloca ~2 MB de RAM (força MEM_ALLOC)
+        // Aloca ~2 MB de RAM
         lixo.push(new Uint8Array(2 * 1024 * 1024).fill(42));
         if (lixo.length > 40) lixo = [];
-        // Escreve no localStorage (força FILE_IO)
+        // Escreve no localStorage
         try { localStorage.setItem('stress_' + Math.random(), 'X'.repeat(50000)); } catch(e) { localStorage.clear(); }
-        // Gera tráfego HTTP (força NET_OUT e PROC)
+        // Gera tráfego HTTP local
         fetch('/?t=' + Date.now()).catch(() => {});
       }, 150);
     </script></body></html>
@@ -98,21 +119,9 @@ def ataque_poisson(chrome_exe):
     httpd, porta = iniciar_servidor_local(html_stress)
     temp_dir = tempfile.mkdtemp(prefix="chrome_dos_")
     procs = []
-    stop_udp = threading.Event()
-
-    # Rajada UDP local para garantir disparo de NET_OUT
-    def flood_udp():
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        payload = b"X" * 512
-        while not stop_udp.is_set():
-            sock.sendto(payload, ("127.0.0.1", 65432))
-            time.sleep(0.05)
-        sock.close()
-
-    t_udp = threading.Thread(target=flood_udp, daemon=True)
-    t_udp.start()
 
     print(f"\n[ATAQUE EM CURSO] A injetar carga no chrome.exe durante {duracao:.0f}s (Ctrl+C para parar)...")
+    registar_ensaio("INICIO ataque_poisson")
     t_inicio = time.perf_counter()
 
     try:
@@ -133,19 +142,15 @@ def ataque_poisson(chrome_exe):
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
             time.sleep(1.5)
-            p_sub.terminate()
-            try:
-                p_sub.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                p_sub.kill()
+            terminar_arvore(p_sub)
             shutil.rmtree(sub_dir, ignore_errors=True)
 
     except KeyboardInterrupt:
         print("\n[INFO] Ataque Poisson interrompido manualmente.")
     finally:
-        stop_udp.set()
         for p in procs:
-            p.terminate()
+            terminar_arvore(p)
+        registar_ensaio("FIM ataque_poisson")
         httpd.shutdown()
         time.sleep(1)
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -178,29 +183,35 @@ def ataque_markov(chrome_exe):
     for s_val, orig, dest, prob in transicoes[:3]:
         print(f"  - {orig:7s} -> {dest:7s} | P = {prob:.5f} | Surpresa = {s_val:.2f}")
 
-    # Gera rajadas curtas de abertura/fecho de ficheiros e sockets (OPEN/CLOSE/NETWORK)
-    # quebrando o ciclo normal dominante do Chrome (READ <-> WRITE)
+    # Arranques curtos e repetidos, com a INTENÇÃO de desviar a sequência normal.
+    # O script não controla as transições geradas: a lista acima é só informativa.
     httpd, porta = iniciar_servidor_local("<html><body>ok</body></html>")
     duracao_ataque = 25.0  # Cobre pelo menos 1 ciclo completo de 15s do ProcMon
-    print(f"\n[ATAQUE EM CURSO] A forçar sequências anómalas OPEN/CLOSE/NETWORK durante {duracao_ataque:.0f}s...")
+    print(f"\n[ATAQUE EM CURSO] Arranques repetidos do Chrome durante {duracao_ataque:.0f}s...")
+    registar_ensaio("INICIO ataque_markov")
     t_inicio = time.perf_counter()
 
     try:
         while (time.perf_counter() - t_inicio) < duracao_ataque:
             temp_dir = tempfile.mkdtemp(prefix="chrome_mkv_")
-            # --dump-dom força arranque rápido, abertura/fecho de DLLs e 1 pedido TCP curto
-            subprocess.run(
+            # --dump-dom: arranque rápido, carrega a página local e termina
+            proc = subprocess.Popen(
                 [chrome_exe, "--headless=new", "--disable-gpu", "--no-first-run",
                  f"--user-data-dir={temp_dir}", "--dump-dom", f"http://127.0.0.1:{porta}"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass   # o ensaio continua
+            finally:
+                terminar_arvore(proc)
+                shutil.rmtree(temp_dir, ignore_errors=True)
     except KeyboardInterrupt:
         print("\n[INFO] Ataque Markov interrompido manualmente.")
-    except subprocess.TimeoutExpired:
-        pass
     finally:
         httpd.shutdown()
+        registar_ensaio("FIM ataque_markov")
         print("[OK] Ataque Markov terminado. Verifica os alertas no terminal do main.py.")
 
 
