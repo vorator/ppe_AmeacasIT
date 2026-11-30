@@ -6,6 +6,10 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.patches import Circle, FancyArrowPatch
 
+from estatistica import poisson_pmf
+from main import PADRAO_ATAQUE, SEMENTE, atraso_detecao, estado_inicial, gerar_sequencia
+from markov_model import surpresas_segmento
+
 PASTA_TREINO = os.path.join("collector", "treino")
 PASTA_GRAFICOS = os.path.join(PASTA_TREINO, "graficos")
 FICHEIRO_POISSON = os.path.join(PASTA_TREINO, "modelo_poisson.json")
@@ -29,7 +33,7 @@ def carregar_modelos():
 
 
 # ==============================================================================
-# GRÁFICO 1: CAUDA DE POISSON (REGIME EXATO vs. APROXIMAÇÃO NORMAL)
+# GRÁFICO 1: POISSON (CAUDA EXATA) vs. DADOS OBSERVADOS
 # ==============================================================================
 def grafico_1_cauda_poisson(mod_poisson):
     grupos = mod_poisson["grupos"]
@@ -45,45 +49,37 @@ def grafico_1_cauda_poisson(mod_poisson):
     for idx, nome in enumerate(nomes):
         ax = axes[idx]
         dados = grupos[nome]
-        mu_real = dados["mu"]
+        mu = dados["mu"]
         k_alerta = dados["k_alerta"]
-        metodo = dados["metodo"]
+        obs = dados["contagens_treino"]
 
-        if metodo == "Exato":
-            mu_e = max(mu_real, 1.0)
-            ks = np.arange(0, max(k_alerta + 4, int(mu_e * 4) + 5))
-            probs = [math.exp(-mu_e) * (mu_e ** int(k)) / math.factorial(int(k)) * 100.0 for k in ks]
-            cores = ["#2b6cb0" if k < k_alerta else "#e53e3e" for k in ks]
+        # Intervalo que contém o corpo da distribuição, o limiar e os dados observados
+        lo = max(0, min(int(mu - 4 * math.sqrt(mu)), min(obs)))
+        hi = max(k_alerta + 4, max(obs) + 2)
+        ks = np.arange(lo, hi + 1)
+        pmf = [poisson_pmf(int(k), mu) * 100.0 for k in ks]
+        cores = ["#2b6cb0" if k < k_alerta else "#e53e3e" for k in ks]
+        ax.bar(ks, pmf, color=cores, width=0.9, alpha=0.55, label="Poisson(μ): P(K = k)")
 
-            ax.bar(ks, probs, color=cores, edgecolor="white", width=0.75)
-            ax.axvline(k_alerta - 0.5, color="#c53030", linestyle="--", linewidth=1.6,
-                       label=f"Limiar k ≥ {k_alerta}")
-            ax.set_ylabel("Probabilidade P(K = k) [%]")
-            ax.set_xticks(ks)
-            ax.legend(loc="upper right", fontsize=8.5)
-        else:
-            mu_n = max(mu_real, 20.0)
-            sigma_n = math.sqrt(mu_n)
-            x = np.linspace(max(0, mu_n - 4 * sigma_n), mu_n + 4.5 * sigma_n, 400)
-            y = (1.0 / (sigma_n * np.sqrt(2 * np.pi))) * np.exp(-0.5 * ((x - mu_n) / sigma_n) ** 2) * 100.0
-
-            ax.plot(x, y, color="#2b6cb0", linewidth=2.0)
-            ax.fill_between(x, y, where=(x < k_alerta), color="#2b6cb0", alpha=0.25, label="Normal (99.9%)")
-            ax.fill_between(x, y, where=(x >= k_alerta), color="#e53e3e", alpha=0.75, label=f"Alerta k ≥ {k_alerta}")
-            ax.axvline(mu_n, color="#2d3748", linestyle=":", linewidth=1.3, label=f"μ = {mu_real}")
-            ax.axvline(k_alerta, color="#c53030", linestyle="--", linewidth=1.6)
-            ax.set_ylabel("Densidade [%]")
-            ax.legend(loc="upper left", fontsize=8)
-
-        ax.set_title(f"{nome} ({metodo} | μ = {mu_real} ev/{duracao:.0f}s)", fontweight="bold", fontsize=10.5)
-        ax.set_xlabel("Nº de eventos (k) na janela")
+        # Frequências observadas no treino, em classes com a densidade por unidade
+        largura = max(1, math.ceil((hi - lo + 1) / 40))
+        limites = np.arange(lo - 0.5, hi + largura + 0.5, largura)
+        hist, _ = np.histogram(obs, bins=limites)
+        ax.stairs(hist / len(obs) / largura * 100.0, limites[:len(hist) + 1],
+                  color="#1a202c", linewidth=1.1, label="Observado (treino)")
+        ax.axvline(k_alerta - 0.5, color="#c53030", linestyle="--", linewidth=1.6,
+                   label=f"Alerta k ≥ {k_alerta}")
+        ax.set_ylabel("Probabilidade por contagem [%]")
+        ax.legend(loc="upper right", fontsize=7.5)
+        ax.set_title(f"{nome} (μ = {mu:.2f} ev/{duracao:.0f}s)", fontweight="bold", fontsize=10.5)
+        ax.set_xlabel("Nº de eventos (k) no bloco")
         ax.grid(axis="y", linestyle=":", alpha=0.6)
 
     # Oculta subplots vazios caso o nº de grupos não seja múltiplo de 3
     for idx in range(n_grupos, len(axes)):
         axes[idx].axis("off")
 
-    plt.suptitle("Modelo Volumétrico de Poisson — Corpo Normal vs. Cauda de Alerta (α = 0.001)",
+    plt.suptitle("Modelo Volumétrico — Poisson teórico vs. contagens observadas (α = 0.001)",
                  fontsize=13.5, fontweight="bold")
     plt.tight_layout()
     caminho = os.path.join(PASTA_GRAFICOS, "01_cauda_poisson.png")
@@ -170,37 +166,23 @@ def grafico_3_chapman_kolmogorov(mod_markov):
 # GRÁFICO 4: SURPRESA MÉDIA (S) — TRÁFEGO NORMAL vs. ATAQUE INJETADO
 # ==============================================================================
 def grafico_4_surpresa_markov(mod_markov):
-    random.seed(42)
+    rng = random.Random(SEMENTE)
     matriz = mod_markov["matriz"]
     pi = mod_markov["distribuicao_estacionaria"]
     w = mod_markov["tamanho_janela"]
     mu_s = mod_markov["mu_s"]
     s_alerta = mod_markov["s_alerta"]
 
-    # Gera 400 transições normais + 200 de exfiltração + 200 normais
-    estado = random.choices(ESTADOS, weights=[pi[e] for e in ESTADOS])[0]
-    seq_normal_1 = [estado]
-    for _ in range(399):
-        estado = random.choices(ESTADOS, weights=[matriz[estado][d] for d in ESTADOS])[0]
-        seq_normal_1.append(estado)
+    # Gera 400 estados normais + 200 de exfiltração + 200 normais
+    e0 = estado_inicial(pi, rng)
+    seq_normal_1 = [e0] + gerar_sequencia(matriz, 399, e0, rng)
+    seq_normal_2 = gerar_sequencia(matriz, 200, PADRAO_ATAQUE[-1], rng)
+    seq_total = seq_normal_1 + PADRAO_ATAQUE + seq_normal_2
+    padrao_ataque = PADRAO_ATAQUE
 
-    padrao_ataque = ["OPEN", "READ", "NETWORK", "CLOSE"] * 50  # 200 estados
-
-    estado = seq_normal_1[-1]
-    seq_normal_2 = []
-    for _ in range(200):
-        estado = random.choices(ESTADOS, weights=[matriz[estado][d] for d in ESTADOS])[0]
-        seq_normal_2.append(estado)
-
-    seq_total = seq_normal_1 + padrao_ataque + seq_normal_2
-
-    # Calcula Surpresa Média deslizante
-    xs = []
-    surpresas = []
-    for i in range(len(seq_total) - w):
-        s_val = sum(-math.log(matriz[seq_total[j]][seq_total[j + 1]]) for j in range(i, i + w)) / w
-        xs.append(i + w)
-        surpresas.append(s_val)
+    # Calcula Surpresa Média deslizante (a janela i termina no estado de índice i + W)
+    surpresas = surpresas_segmento(matriz, seq_total, w)
+    xs = [i + w for i in range(len(surpresas))]
 
     inicio_ataque = len(seq_normal_1)
     fim_ataque = inicio_ataque + len(padrao_ataque)
@@ -211,12 +193,14 @@ def grafico_4_surpresa_markov(mod_markov):
     ax.axhline(mu_s, color="#38a169", linestyle=":", linewidth=1.6, label=f"Média Normal μ_S = {mu_s:.2f}")
     ax.axhline(s_alerta, color="#e53e3e", linestyle="--", linewidth=2.0, label=f"Limiar Alerta S_alerta (μ+4σ) = {s_alerta:.2f}")
 
-    # Marca o primeiro ponto de deteção (MTFA)
-    detecao = next(((x, s) for x, s in zip(xs, surpresas) if x >= inicio_ataque and s >= s_alerta), None)
-    if detecao:
+    # 1.º alerta, com a mesma contagem da Fase 3 (1 = primeiro estado de ataque)
+    atraso, _ = atraso_detecao(matriz, seq_normal_1, w, s_alerta)
+    if atraso is not None:
+        x_det = inicio_ataque + atraso - 1
+        detecao = (x_det, surpresas[x_det - w])
         ax.scatter([detecao[0]], [detecao[1]], color="#c53030", zorder=5, s=60)
         ax.annotate(
-            f"1º Alerta (MTFA = {detecao[0] - inicio_ataque} passos)",
+            f"1º alerta (atraso = {atraso} estados; 1 execução)",
             xy=detecao,
             xytext=(detecao[0] + 25, detecao[1] + 0.35),
             arrowprops=dict(arrowstyle="->", color="#c53030", lw=1.5),
@@ -226,7 +210,7 @@ def grafico_4_surpresa_markov(mod_markov):
         )
 
     ax.set_title("Deteção Comportamental de Markov — Evolução da Surpresa Média (S)", fontsize=12.5, fontweight="bold")
-    ax.set_xlabel("Passo da Sequência de Syscalls (t)")
+    ax.set_xlabel("Passo da Sequência de Eventos (t)")
     ax.set_ylabel("Surpresa Média S = -1/W Σ ln(p)")
     ax.grid(True, linestyle=":", alpha=0.6)
     ax.legend(loc="upper right", fontsize=8.8)

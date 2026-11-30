@@ -1,224 +1,273 @@
+"""Detetor híbrido de ameaças: Poisson + Cadeias de Markov sobre eventos do ProcMon."""
+import csv
+import gzip
+import json
 import os
-import math
-import msvcrt
 import random
+import statistics
 import threading
 import time
 from datetime import datetime
-from collector import PASTA_TREINO, capturar_procmon
-from collections import deque
-from collector import capturar_procmon
-from poisson_model import treinar_poisson, carregar_modelo_poisson, monitorizar_poisson
-from markov_model import (
-    ESTADOS_MARKOV,
-    treinar_markov,
-    carregar_modelo_markov,
-    avaliar_markov,
-    calcular_chapman_kolmogorov,
-    calcular_distribuicao_estacionaria,
-)
 
-TEMPO_TREINO_S = 60.0
-TEMPO_CICLO_MARKOV_S = 15.0
+from collector import DURACAO_BLOCO_S, PASTA_TREINO, PROCESSO_ALVO, capturar_bloco
+from estatistica import AmostradorPoisson, poisson_cauda
+import markov_model as mk
+import poisson_model as pm
+
+BLOCOS_TREINO_OMISSAO = 40            # 40 x 15 s = 10 min de captura (+ exportações)
+FRACAO_TREINO, FRACAO_CALIBRACAO = 0.6, 0.2     # restantes 20%: teste
+SEMENTE = 42
+REPETICOES_MARKOV = 500
+REPETICOES_POISSON = 100000
+
+FICHEIRO_DADOS = os.path.join(PASTA_TREINO, "dados_treino.json.gz")
 FICHEIRO_ALERTAS = os.path.join(PASTA_TREINO, "alertas_monitorizacao.log")
+FICHEIRO_BLOCOS = os.path.join(PASTA_TREINO, "monitorizacao_blocos.csv")
+PADRAO_ATAQUE = ['OPEN', 'READ', 'NETWORK', 'CLOSE'] * 50
+
 
 def esperar_tecla_enter(stop_event):
+    import msvcrt                      # só existe no Windows
     while not stop_event.is_set():
-        if msvcrt.kbhit():
-            tecla = msvcrt.getwch()
-            if tecla in ('\r', '\n'):
-                print("\n[INFO] Enter detetado. A terminar com segurança...")
-                stop_event.set()
-                break
+        if msvcrt.kbhit() and msvcrt.getwch() in ('\r', '\n'):
+            print("\n[INFO] Enter detetado. A terminar com segurança...")
+            stop_event.set()
+            break
         time.sleep(0.1)
 
 
-def fase_1_treino():
+def _iniciar_teclado():
     stop_event = threading.Event()
-    print(f"\n[FASE 1] Treino simultâneo ({TEMPO_TREINO_S:.0f}s) sobre chrome.exe.")
-    print("Navega normalmente no Chrome. Prime [Enter] para cancelar...")
+    threading.Thread(target=esperar_tecla_enter, args=(stop_event,), daemon=True).start()
+    return stop_event
 
-    t_teclado = threading.Thread(target=esperar_tecla_enter, args=(stop_event,), daemon=True)
-    t_poisson = threading.Thread(target=treinar_poisson, args=(TEMPO_TREINO_S, stop_event))
 
-    t_teclado.start()
-    t_poisson.start()
+def preparar_bloco(bloco):
+    """Reduz um bloco ao que os dois modelos precisam (o mesmo bloco alimenta ambos)."""
+    return {'inicio': bloco['inicio'], 'duracao_s': bloco['duracao_s'],
+            'chegadas': pm.extrair_chegadas(bloco),
+            'segmentos': mk.extrair_segmentos(bloco)}
 
-    ok_procmon = capturar_procmon(TEMPO_TREINO_S, stop_event)
-    t_poisson.join()
+
+def treinar_modelos(blocos, processo):
+    """Divisão temporal por blocos: treino -> calibração -> teste."""
+    n = len(blocos)
+    a = int(n * FRACAO_TREINO)
+    b = int(n * (FRACAO_TREINO + FRACAO_CALIBRACAO))
+    seg = [x['segmentos'] for x in blocos]
+    modelo_markov = mk.treinar_markov(seg[:a], seg[a:b], seg[b:], processo)
+    # Poisson não tem passo de calibração: estima mu com treino+calibração.
+    # O conjunto de teste é o mesmo nos dois modelos.
+    ch = [x['chegadas'] for x in blocos]
+    modelo_poisson = pm.treinar_poisson(ch[:b], ch[b:], blocos[0]['duracao_s'])
+    modelo_poisson['processo'] = processo
+    # Só grava depois de ambos terem sucesso (modelos sempre do mesmo conjunto)
+    for caminho, modelo in ((mk.FICHEIRO_MODELO, modelo_markov),
+                            (pm.FICHEIRO_MODELO, modelo_poisson)):
+        with open(caminho, 'w', encoding='utf-8') as f:
+            json.dump(modelo, f, indent=2)
+
+
+def fase_1_treino():
+    processo = input(f"Processo-alvo [{PROCESSO_ALVO}]: ").strip() or PROCESSO_ALVO
+    texto = input(f"Número de blocos de {DURACAO_BLOCO_S:.0f}s [{BLOCOS_TREINO_OMISSAO}]: ").strip()
+    try:
+        n = int(texto) if texto else BLOCOS_TREINO_OMISSAO
+    except ValueError:
+        print("[ERRO] Número inválido.")
+        return
+    if n < 10:
+        print("[ERRO] Usa pelo menos 10 blocos.")
+        return
+
+    print(f"\n[FASE 1] {n} blocos sobre {processo}. Usa a aplicação normalmente.")
+    print("Prime [Enter] para cancelar...")
+    stop_event = _iniciar_teclado()
+    blocos, falhas = [], 0
+    while len(blocos) < n and not stop_event.is_set():
+        bloco = capturar_bloco(stop_event, processo)
+        if bloco is None:
+            if not stop_event.is_set():
+                falhas += 1
+                if falhas >= 3:
+                    print("[ERRO] 3 capturas falhadas. Treino abortado.")
+                    break
+            continue
+        falhas = 0
+        blocos.append(preparar_bloco(bloco))
+        print(f"  Bloco {len(blocos)}/{n}: {len(bloco['eventos'])} eventos de {processo}")
+    cancelado = len(blocos) < n
     stop_event.set()
+    if cancelado:
+        print("[INFO] Treino incompleto; os modelos não foram alterados.")
+        return
 
-    if ok_procmon:
-        treinar_markov()
-        print("\n[OK] Treino concluído e modelos guardados em collector/treino/.")
+    with gzip.open(FICHEIRO_DADOS, 'wt', encoding='utf-8') as f:
+        json.dump({'processo': processo, 'blocos': blocos}, f)
+    try:
+        treinar_modelos(blocos, processo)
+        print("\n[OK] Modelos guardados em collector/treino/.")
+    except ValueError as erro:
+        print(f"[ERRO] {erro}")
+
+
+def carregar_modelos():
+    mod_p, mod_m = pm.carregar_modelo_poisson(), mk.carregar_modelo_markov()
+    if not mod_p or not mod_m:
+        print("\n[ERRO] Modelos inexistentes ou antigos. Executa a Fase 1.")
+        return None, None
+    return mod_p, mod_m
 
 
 def fase_2_monitorizacao():
-    mod_poisson = carregar_modelo_poisson()
-    mod_markov = carregar_modelo_markov()
-
-    if not mod_poisson or not mod_markov:
-        print("\n[ERRO] Modelos inexistentes. Executa a Fase 1 primeiro.")
+    mod_p, mod_m = carregar_modelos()
+    if not mod_p:
         return
+    processo, duracao = mod_m['processo'], mod_p['duracao_janela_s']
+    print(f"\n[FASE 2] Monitorização de {processo} em blocos de {duracao:.0f}s.")
+    print("Há pausas sem captura durante a exportação. Prime [Enter] para parar...\n")
+    stop_event = _iniciar_teclado()
 
-    stop_event = threading.Event()
-    alertas_sessao = []
-    lock_alertas = threading.Lock()
-    data_inicio = datetime.now()
+    def registar(linha):               # gravação imediata
+        with open(FICHEIRO_ALERTAS, 'a', encoding='utf-8') as f:
+            f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {linha}\n")
 
-    def registar_alerta(msg):
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with lock_alertas:
-            alertas_sessao.append(f"[{ts}] {msg}")
-
-    print("\n[FASE 2] Monitorização simultânea ativa (Poisson + Markov).")
-    print("Apenas alertas serão mostrados. Prime [Enter] para voltar ao menu...\n")
-
-    t_teclado = threading.Thread(target=esperar_tecla_enter, args=(stop_event,), daemon=True)
-    t_poisson = threading.Thread(
-        target=monitorizar_poisson,
-        args=(mod_poisson, stop_event, registar_alerta),
-    )
-
-    t_teclado.start()
-    t_poisson.start()
-
-    ultimo_estado = None
-    janela_log = deque()
-
-    while not stop_event.is_set():
-        if capturar_procmon(TEMPO_CICLO_MARKOV_S, stop_event):
-            if not stop_event.is_set():
-                ultimo_estado = avaliar_markov(mod_markov, ultimo_estado, janela_log, registar_alerta)
-
-    t_poisson.join()
-    data_fim = datetime.now()
-
-    # Gravação incremental (append) no final da monitorização
-    with open(FICHEIRO_ALERTAS, mode='a', encoding='utf-8') as f:
-        f.write("=" * 70 + "\n")
-        f.write(f"SESSÃO DE MONITORIZAÇÃO\n")
-        f.write(f"Início : {data_inicio.strftime('%Y-%m-%d %H:%M:%S')}\n")
-        f.write(f"Fim    : {data_fim.strftime('%Y-%m-%d %H:%M:%S')}\n")
-        f.write(f"Total  : {len(alertas_sessao)} anomalia(s) detetada(s)\n")
-        f.write("-" * 70 + "\n")
-        if alertas_sessao:
-            for linha in alertas_sessao:
-                f.write(linha + "\n")
-        else:
-            f.write("Nenhuma anomalia detetada.\n")
-        f.write("\n")
-
-    print(f"[OK] Registo da sessão guardado em '{FICHEIRO_ALERTAS}'.")
+    novo = not os.path.exists(FICHEIRO_BLOCOS)
+    registar(f"INÍCIO DE SESSÃO ({processo})")
+    with open(FICHEIRO_BLOCOS, 'a', newline='', encoding='utf-8') as f:
+        escritor = csv.writer(f)
+        if novo:
+            escritor.writerow(['inicio_bloco', 'duracao_s', *pm.STATES, 'janelas_markov',
+                               'janelas_anomalas', 'episodios', 's_max', 'pids_avaliados'])
+        while not stop_event.is_set():
+            bloco = capturar_bloco(stop_event, processo, duracao)
+            if bloco is None:
+                stop_event.wait(1.0)
+                continue
+            contagens = pm.avaliar_poisson(mod_p, bloco, registar)
+            r = mk.avaliar_markov(mod_m, bloco, registar)
+            escritor.writerow([bloco['inicio'], duracao, *[contagens[g] for g in pm.STATES],
+                               r['janelas'], r['anomalas'], r['episodios'], r['s_max'],
+                               r['pids_avaliados']])
+            f.flush()
+    registar("FIM DE SESSÃO")
+    print(f"[OK] Registos em '{FICHEIRO_ALERTAS}' e '{FICHEIRO_BLOCOS}'.")
 
 
-def _gerar_poisson(lam):
-    """Gera uma amostra de Poisson(lam) (Knuth para lam<=30, Normal para lam>30)."""
-    if lam <= 0:
-        return 0
-    if lam > 30:
-        return max(0, int(round(random.gauss(lam, math.sqrt(lam)))))
-    L = math.exp(-lam)
-    k = 0
-    p = 1.0
-    while p > L:
-        k += 1
-        p *= random.random()
-    return k - 1
+def gerar_sequencia(matriz, n, estado, rng):
+    """n estados gerados pela cadeia, a seguir a 'estado' (que não é incluído)."""
+    seq = []
+    for _ in range(n):
+        estado = rng.choices(mk.ESTADOS_MARKOV,
+                             weights=[matriz[estado][d] for d in mk.ESTADOS_MARKOV])[0]
+        seq.append(estado)
+    return seq
+
+
+def estado_inicial(pi, rng):
+    return rng.choices(mk.ESTADOS_MARKOV, weights=[pi[e] for e in mk.ESTADOS_MARKOV])[0]
+
+
+def atraso_detecao(matriz, normal, w, limiar):
+    """
+    Número de estados de ataque observados até ao 1.º alerta (1 = primeiro estado).
+    'normal' são os estados anteriores ao ataque (pelo menos w).
+    """
+    seq = normal[-w:] + PADRAO_ATAQUE
+    valores = mk.surpresas_segmento(matriz, seq, w)
+    # valores[i] termina no índice i + w; o 1.º estado de ataque está no índice w
+    atraso = next((i + 1 for i, s in enumerate(valores) if s >= limiar), None)
+    return atraso, max(valores)
+
+
+def simular_markov(mod_m, repeticoes=REPETICOES_MARKOV, semente=SEMENTE):
+    rng = random.Random(semente)
+    matriz, w, limiar = mod_m['matriz'], mod_m['tamanho_janela'], mod_m['s_alerta']
+    pi = mod_m['distribuicao_estacionaria']
+    janelas = alarmes = seqs_com_alarme = 0
+    atrasos, picos = [], []
+    for _ in range(repeticoes):
+        e0 = estado_inicial(pi, rng)
+        normal = [e0] + gerar_sequencia(matriz, 999, e0, rng)
+        valores = mk.surpresas_segmento(matriz, normal, w)
+        a = sum(s >= limiar for s in valores)
+        janelas += len(valores)
+        alarmes += a
+        seqs_com_alarme += a > 0
+        atraso, pico = atraso_detecao(matriz, normal, w, limiar)
+        picos.append(pico)
+        if atraso is not None:
+            atrasos.append(atraso)
+    return {'fa_janelas': alarmes / janelas, 'fa_sequencias': seqs_com_alarme / repeticoes,
+            'taxa_detecao': len(atrasos) / repeticoes, 'atrasos': atrasos, 'picos': picos}
+
+
+def simular_poisson(mod_p, repeticoes=REPETICOES_POISSON, semente=SEMENTE):
+    rng = random.Random(semente)
+    resultados = {}
+    for g, d in mod_p['grupos'].items():
+        mu, k = d['mu'], d['k_alerta']
+        lam_dos = max(3.0 * mu, 15.0)
+        normal, dos = AmostradorPoisson(mu), AmostradorPoisson(lam_dos)
+        resultados[g] = {
+            'k_alerta': k, 'lambda_dos': lam_dos,
+            'fa_teorico': poisson_cauda(k, mu),
+            'fa_simulado': sum(normal.amostra(rng) >= k for _ in range(repeticoes)) / repeticoes,
+            'potencia_teorica': poisson_cauda(k, lam_dos),
+            'potencia_simulada': sum(dos.amostra(rng) >= k for _ in range(repeticoes)) / repeticoes,
+        }
+    return resultados
 
 
 def fase_3_simulacao():
-    mod_poisson = carregar_modelo_poisson()
-    mod_markov = carregar_modelo_markov()
-
-    if not mod_poisson or not mod_markov:
-        print("\n[ERRO] Modelos inexistentes. Executa a Fase 1 primeiro.")
+    mod_p, mod_m = carregar_modelos()
+    if not mod_p:
         return
+    matriz, pi = mod_m['matriz'], mod_m['distribuicao_estacionaria']
+    print(f"\n=== [FASE 3] ANÁLISE TEÓRICA & SIMULAÇÃO (semente={SEMENTE}) ===")
+    print("\n1) DISTRIBUIÇÃO ESTACIONÁRIA (π) & CHAPMAN-KOLMOGOROV (P^n):")
+    print("   π         :", " | ".join(f"{e}:{pi[e]:.4f}" for e in mk.ESTADOS_MARKOV))
+    for n in (2, 5, 20, 30):
+        pn = mk.calcular_chapman_kolmogorov(matriz, n)
+        dif = max(abs(pn[o][d] - pi[d]) for o in pn for d in pn)
+        print(f"   P^{n:<2d}[OPEN] :", " | ".join(f"{e}:{pn['OPEN'][e]:.4f}" for e in mk.ESTADOS_MARKOV),
+              f"| max|P^n - π| (todas as linhas) = {dif:.2e}")
 
-    matriz = mod_markov['matriz']
-    s_alerta = mod_markov['s_alerta']
-    w = mod_markov['tamanho_janela']
-    pi = mod_markov.get('distribuicao_estacionaria') or calcular_distribuicao_estacionaria(matriz)
+    r = simular_markov(mod_m)
+    print(f"\n2) SIMULAÇÃO MARKOV ({REPETICOES_MARKOV} repetições, W={mod_m['tamanho_janela']}, "
+          f"S_alerta={mod_m['s_alerta']:.4f}):")
+    print(f"   Normal sintético: janelas em alarme {r['fa_janelas']:.4%} | "
+          f"sequências com algum alarme {r['fa_sequencias']:.2%}")
+    print("   (dados gerados pela própria P: NÃO mede os falsos alarmes reais)")
+    print(f"   Exfiltração: taxa de deteção {r['taxa_detecao']:.2%} | "
+          f"S_max médio {statistics.fmean(r['picos']):.4f}")
+    if r['atrasos']:
+        media = statistics.fmean(r['atrasos'])
+        print(f"   Atraso até ao 1.º alerta: média {media:.1f} estados "
+              f"({media / len(PADRAO_ATAQUE):.1%} do ataque) | min {min(r['atrasos'])} "
+              f"| max {max(r['atrasos'])} (só execuções detetadas)")
 
-    print("\n=== [FASE 3] ANÁLISE TEÓRICA & SIMULAÇÃO DE ATAQUES ===")
-
-    # 1. Distribuição Estacionária e Chapman-Kolmogorov
-    print("\n1) DISTRIBUIÇÃO ESTACIONÁRIA (\u03C0) & CHAPMAN-KOLMOGOROV (P^n):")
-    print("   \u03C0      :", " | ".join(f"{e}:{pi[e]:.4f}" for e in ESTADOS_MARKOV))
-    for n in (2, 5, 20):
-        pn = calcular_chapman_kolmogorov(matriz, n)
-        linha_open = pn['OPEN']
-        print(f"   P^{n:<2d}[OPEN]:", " | ".join(f"{e}:{linha_open[e]:.4f}" for e in ESTADOS_MARKOV))
-
-    # 2. Simulação Markov: Sequência Normal + Injeção de Exfiltração
-    print(f"\n2) SIMULAÇÃO MARKOV (W={w}, S_alerta={s_alerta:.4f}):")
-    n_normal = 1000
-    estado = random.choices(ESTADOS_MARKOV, weights=[pi[e] for e in ESTADOS_MARKOV])[0]
-    seq_normal = [estado]
-    for _ in range(n_normal - 1):
-        probs = [matriz[estado][d] for d in ESTADOS_MARKOV]
-        estado = random.choices(ESTADOS_MARKOV, weights=probs)[0]
-        seq_normal.append(estado)
-
-    # Avaliar Falsos Alarmes na sequência normal simulada
-    falsos_alarmes = 0
-    total_janelas = len(seq_normal) - w
-    for i in range(total_janelas):
-        s_val = sum(-math.log(matriz[seq_normal[j]][seq_normal[j + 1]]) for j in range(i, i + w)) / w
-        if s_val >= s_alerta:
-            falsos_alarmes += 1
-    fa_pct = (falsos_alarmes / total_janelas) * 100 if total_janelas > 0 else 0.0
-    print(f"   [Tráfego Normal Sintético] {n_normal} estados | Falsos Alarmes (FA%): {fa_pct:.2f}%")
-
-    # Injetar padrão de exfiltração (OPEN -> READ -> NETWORK -> CLOSE repetido)
-    padrao_ataque = ['OPEN', 'READ', 'NETWORK', 'CLOSE'] * 50  # 200 estados anómalos
-    seq_combinada = seq_normal[-w:] + padrao_ataque
-    primeiro_alerta = None
-    s_pico = 0.0
-    for i in range(len(padrao_ataque)):
-        s_val = sum(-math.log(matriz[seq_combinada[j]][seq_combinada[j + 1]]) for j in range(i, i + w)) / w
-        if s_val > s_pico:
-            s_pico = s_val
-        if s_val >= s_alerta and primeiro_alerta is None:
-            primeiro_alerta = i + 1  # passos após início do ataque
-
-    if primeiro_alerta is not None:
-        mtfa_pct = (primeiro_alerta / len(padrao_ataque)) * 100
-        print(f"   [Ataque Injetado: Exfiltração] DETETADO! | MTFA: {primeiro_alerta} passos ({mtfa_pct:.1f}%) | S_max={s_pico:.4f}")
-    else:
-        print(f"   [Ataque Injetado: Exfiltração] NÃO detetado | S_max={s_pico:.4f}")
-
-    # 3. Simulação Poisson: Carga Normal vs. Pico DoS
-    print("\n3) SIMULAÇÃO POISSON (Injeção de Pico Volumétrico DoS):")
-    for grupo, dados in mod_poisson['grupos'].items():
-        mu = dados['mu']
-        k_alerta = dados['k_alerta']
-        k_normal = _gerar_poisson(mu)
-        # Simula um pico DoS de 3x a média normal (ou +15 eventos se mu=0)
-        k_dos = _gerar_poisson(max(mu * 3.0, 15.0))
-        status_norm = "ALERTA" if k_normal >= k_alerta else "Normal"
-        status_dos = "DETETADO" if k_dos >= k_alerta else "Falhou"
-        print(f"   {grupo:10s} | Limiar={k_alerta:4d} | Normal={k_normal:4d} ({status_norm:6s}) | DoS={k_dos:4d} ({status_dos})")
+    print(f"\n3) SIMULAÇÃO POISSON ({REPETICOES_POISSON} amostras por grupo):")
+    for g, x in simular_poisson(mod_p).items():
+        print(f"   {g:9s} k>={x['k_alerta']:6d} | FA teórico {x['fa_teorico']:.4%} / simulado "
+              f"{x['fa_simulado']:.4%} | DoS lambda={x['lambda_dos']:.1f}: deteção teórica "
+              f"{x['potencia_teorica']:.2%} / simulada {x['potencia_simulada']:.2%}")
+    print("   Estes valores são válidos SE as contagens forem Poisson (ver 'ajuste' no modelo).")
 
 
 def main():
     while True:
         print("\n=== DETETOR HÍBRIDO DE AMEAÇAS (POISSON + MARKOV) ===")
-        print(f"1 - FASE 1: Treinar Modelos ({TEMPO_TREINO_S:.0f}s)")
-        print("2 - FASE 2: Monitorização Contínua (Enter para parar)")
+        print("1 - FASE 1: Treinar Modelos")
+        print("2 - FASE 2: Monitorização Contínua por blocos (Enter para parar)")
         print("3 - FASE 3: Simulação & Injeção Estocástica de Ataques")
         print("x - Sair")
         opcao = input("Opção: ").strip().lower()
-
         if opcao == 'x':
-            print("A terminar...")
             break
-        elif opcao == '1':
-            fase_1_treino()
-        elif opcao == '2':
-            fase_2_monitorizacao()
-        elif opcao == '3':
-            fase_3_simulacao()
+        acao = {'1': fase_1_treino, '2': fase_2_monitorizacao, '3': fase_3_simulacao}.get(opcao)
+        if acao:
+            acao()
         else:
             print("Opção inválida.")
 

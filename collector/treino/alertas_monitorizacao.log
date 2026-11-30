@@ -1,9 +1,19 @@
-======================================================================
-SESSÃO DE MONITORIZAÇÃO
-Início : 2026-11-28 17:39:35
-Fim    : 2026-11-28 17:41:00
-Total  : 2 anomalia(s) detetada(s)
-----------------------------------------------------------------------
-[2026-11-28 17:39:58] [ALERTA POISSON] PRIV_EXEC  | k=6 >= 6 (mu=1)
-[2026-11-28 17:40:46] [ALERTA MARKOV ] chrome.exe | 48 janela(s) anómala(s) | S_max=2.1820 >= 2.1021
-
+[2026-11-29 22:01:39] INÍCIO DE SESSÃO (chrome.exe)
+[2026-11-29 22:02:29] [ALERTA POISSON] INIT      | k=514 >= 56 (mu=35.69) | bloco 2026-11-29T22:01:40
+[2026-11-29 22:02:29] [ALERTA POISSON] PROC      | k=1295 >= 80 (mu=54.97) | bloco 2026-11-29T22:01:40
+[2026-11-29 22:02:29] [ALERTA POISSON] NET_OUT   | k=610 >= 460 (mu=396.06) | bloco 2026-11-29T22:01:40
+[2026-11-29 22:02:29] [ALERTA POISSON] PRIV_EXEC | k=152 >= 26 (mu=12.84) | bloco 2026-11-29T22:01:40
+[2026-11-29 22:02:29] [ALERTA POISSON] MEM_ALLOC | k=2301 >= 160 (mu=123.31) | bloco 2026-11-29T22:01:40
+[2026-11-29 22:02:29] [ALERTA MARKOV ] chrome.exe PID=13224 | 2 episódio(s), 9 janela(s) | S_max=2.7699 >= 2.7424 | bloco 2026-11-29T22:01:40
+[2026-11-29 22:03:12] [ALERTA POISSON] INIT      | k=958 >= 56 (mu=35.69) | bloco 2026-11-29T22:02:30
+[2026-11-29 22:03:12] [ALERTA POISSON] FILE_IO   | k=51314 >= 42827 (mu=42189.91) | bloco 2026-11-29T22:02:30
+[2026-11-29 22:03:12] [ALERTA POISSON] PROC      | k=2274 >= 80 (mu=54.97) | bloco 2026-11-29T22:02:30
+[2026-11-29 22:03:12] [ALERTA POISSON] PRIV_EXEC | k=378 >= 26 (mu=12.84) | bloco 2026-11-29T22:02:30
+[2026-11-29 22:03:12] [ALERTA POISSON] MEM_ALLOC | k=4156 >= 160 (mu=123.31) | bloco 2026-11-29T22:02:30
+[2026-11-29 22:03:12] [ALERTA MARKOV ] chrome.exe PID=16772 | 9 episódio(s), 150 janela(s) | S_max=3.0338 >= 2.7424 | bloco 2026-11-29T22:02:30
+[2026-11-29 22:03:12] [ALERTA MARKOV ] chrome.exe PID=26424 | 8 episódio(s), 19 janela(s) | S_max=2.8038 >= 2.7424 | bloco 2026-11-29T22:02:30
+[2026-11-29 22:03:12] [ALERTA MARKOV ] chrome.exe PID=22972 | 1 episódio(s), 30 janela(s) | S_max=2.9024 >= 2.7424 | bloco 2026-11-29T22:02:30
+[2026-11-29 22:03:12] [ALERTA MARKOV ] chrome.exe PID=25972 | 8 episódio(s), 99 janela(s) | S_max=2.9705 >= 2.7424 | bloco 2026-11-29T22:02:30
+[2026-11-29 22:03:12] [ALERTA MARKOV ] chrome.exe PID=16500 | 2 episódio(s), 25 janela(s) | S_max=2.8934 >= 2.7424 | bloco 2026-11-29T22:02:30
+[2026-11-29 22:03:12] [ALERTA MARKOV ] chrome.exe PID=25764 | 8 episódio(s), 42 janela(s) | S_max=2.8790 >= 2.7424 | bloco 2026-11-29T22:02:30
+[2026-11-29 22:03:12] FIM DE SESSÃO
